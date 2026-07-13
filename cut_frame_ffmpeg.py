@@ -12,21 +12,21 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 JSON_DIR = "/home/baokhuu/AIC/scene_segments_pytorch"
 VIDEO_DIR = "/home/baokhuu/AIC/Videos"
-OUTPUT_DIR = "/home/baokhuu/AIC/frames"
-CHECKPOINT_PATH = "/home/baokhuu/AIC/checkpoint_frames_gpu_batch.json"
+OUTPUT_DIR = "/home/baokhuu/AIC/frames_webp"
+CHECKPOINT_PATH = "/home/baokhuu/AIC/checkpoint_frames_webp.json"
 
 VIDEO_EXT = ".mp4"
 JSON_EXT = ".json"
 
-# RTX 3050 4GB: start with 1 or 2. Increase only if stable.
 MAX_WORKERS = 2
-
-# Try NVIDIA GPU decode first. If it fails, fallback to CPU automatically.
 USE_GPU_DECODE = True
 
-# If a video has many target frames, split the select filter into chunks.
-# This avoids making a very long FFmpeg filter expression.
-FRAMES_PER_FFMPEG_CALL = 800
+# Smaller chunk = starts faster and safer if interrupted.
+# Larger chunk = fewer ffmpeg calls but slower startup per chunk.
+FRAMES_PER_FFMPEG_CALL = 300
+
+WEBP_QUALITY = 75
+WEBP_COMPRESSION_LEVEL = 6
 
 checkpoint_lock = threading.Lock()
 
@@ -125,6 +125,13 @@ def check_ffmpeg():
         raise RuntimeError("Cannot run ffmpeg.")
 
 
+def check_libwebp():
+    result = run_cmd(["ffmpeg", "-hide_banner", "-encoders"])
+    text = (result.stdout + "\n" + result.stderr).lower()
+    if "libwebp" not in text:
+        raise RuntimeError("Your FFmpeg does not support libwebp.")
+
+
 def ffmpeg_supports_cuda():
     try:
         result = run_cmd(["ffmpeg", "-hide_banner", "-hwaccels"])
@@ -135,51 +142,23 @@ def ffmpeg_supports_cuda():
     return "cuda" in text
 
 
-def get_total_frames_ffprobe(video_path):
-    cmd = [
-        "ffprobe",
-        "-v", "error",
-        "-select_streams", "v:0",
-        "-count_frames",
-        "-show_entries", "stream=nb_read_frames",
-        "-of", "default=nokey=1:noprint_wrappers=1",
-        video_path,
-    ]
-
-    try:
-        result = run_cmd(cmd)
-    except FileNotFoundError:
-        return None
-
-    if result.returncode != 0:
-        return None
-
-    text = result.stdout.strip()
-    if text.isdigit():
-        return int(text)
-
-    return None
-
-
 def chunk_list(values, chunk_size):
     for i in range(0, len(values), chunk_size):
         yield values[i:i + chunk_size]
 
 
 def build_select_filter(frame_ids):
-    # Example: select=eq(n\,10)+eq(n\,20)+eq(n\,30)
     expr = "+".join(f"eq(n\\,{int(frame_id)})" for frame_id in frame_ids)
     return f"select={expr}"
 
 
 def extract_frames_batch_ffmpeg(video_path, frame_ids, output_dir, video_id, use_gpu=True):
     """
-    Extract many exact frame numbers with ONE FFmpeg decode pass per chunk.
-
-    This is much faster than starting FFmpeg once per frame. GPU mode uses
-    NVIDIA NVDEC/CUDA for decode when your FFmpeg build supports it.
-
-    Output names are exact original frame ids, e.g. 12345.jpg.
+    Fast and safer WebP extraction:
+    - No ffprobe total-frame counting.
+    - No .tmp_extract folder.
+    - FFmpeg writes directly as original frame_id.webp.
+    - If interrupted, already written images remain in the final output folder.
     """
     os.makedirs(output_dir, exist_ok=True)
 
@@ -190,13 +169,14 @@ def extract_frames_batch_ffmpeg(video_path, frame_ids, output_dir, video_id, use
     extracted = set()
 
     for chunk_index, chunk_frames in enumerate(chunk_list(frame_ids, FRAMES_PER_FFMPEG_CALL)):
-        temp_dir = os.path.join(output_dir, f".tmp_extract_{os.getpid()}_{chunk_index}")
-        if os.path.isdir(temp_dir):
-            shutil.rmtree(temp_dir)
-        os.makedirs(temp_dir, exist_ok=True)
-
-        output_pattern = os.path.join(temp_dir, "selected_%06d.jpg")
         vf_expr = build_select_filter(chunk_frames)
+        output_pattern = os.path.join(output_dir, "%d.webp")
+
+        print(
+            f"[FFMPEG] {video_id} chunk {chunk_index}: "
+            f"extracting {len(chunk_frames)} frames "
+            f"({chunk_frames[0]} -> {chunk_frames[-1]})"
+        )
 
         cmd = [
             "ffmpeg",
@@ -206,54 +186,38 @@ def extract_frames_batch_ffmpeg(video_path, frame_ids, output_dir, video_id, use
         ]
 
         if use_gpu:
-            # GPU decode through NVIDIA NVDEC/CUDA. The output JPEG still has to be
-            # written on CPU/disk, so GPU usage may be brief, but CPU decode load drops.
             cmd += ["-hwaccel", "cuda"]
         else:
             cmd += ["-hwaccel", "none"]
 
         cmd += [
             "-i", video_path,
-            "-vf", vf_expr,
+
+            # setpts=N makes output PTS equal to original frame index.
+            # frame_pts=1 then uses that PTS value as filename.
+            "-vf", f"settb=expr=1/1,setpts=N,{vf_expr}",
             "-vsync", "0",
-            "-q:v", "2",
+            "-frame_pts", "1",
+
+            "-c:v", "libwebp",
+            "-quality", str(WEBP_QUALITY),
+            "-compression_level", str(WEBP_COMPRESSION_LEVEL),
             output_pattern,
         ]
 
         result = run_cmd(cmd)
 
         if result.returncode != 0:
-            shutil.rmtree(temp_dir, ignore_errors=True)
             mode = "GPU" if use_gpu else "CPU"
             print(f"[{mode} FFMPEG FAILED] {video_id} chunk {chunk_index}")
             if result.stderr.strip():
                 print(result.stderr.strip())
             return extracted
 
-        selected_files = sorted(
-            os.path.join(temp_dir, name)
-            for name in os.listdir(temp_dir)
-            if name.lower().endswith(".jpg")
-        )
-
-        if len(selected_files) != len(chunk_frames):
-            print(
-                f"[WARNING] {video_id} chunk {chunk_index}: "
-                f"expected {len(chunk_frames)} frames, got {len(selected_files)}"
-            )
-
-        for src, frame_id in zip(selected_files, chunk_frames):
-            dst = os.path.join(output_dir, f"{frame_id}.jpg")
-            tmp_dst = dst + ".tmp.jpg"
-
-            if os.path.exists(tmp_dst):
-                os.remove(tmp_dst)
-
-            shutil.move(src, tmp_dst)
-            os.replace(tmp_dst, dst)
-            extracted.add(frame_id)
-
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        for frame_id in chunk_frames:
+            save_path = os.path.join(output_dir, f"{frame_id}.webp")
+            if os.path.exists(save_path) and os.path.getsize(save_path) > 0:
+                extracted.add(frame_id)
 
     return extracted
 
@@ -282,8 +246,6 @@ def process_video(video_id, scenes, checkpoint, cuda_available):
         except Exception as e:
             print(f"[BAD SCENE] {video_id}: {e} | scene = {scene}")
 
-    total_frames = get_total_frames_ffprobe(video_path)
-
     valid_frames = []
     for frame_id in sorted(target_frames):
         if frame_id in done_frames:
@@ -291,21 +253,15 @@ def process_video(video_id, scenes, checkpoint, cuda_available):
         if frame_id < 0:
             print(f"[SKIP] {video_id} frame {frame_id} < 0")
             continue
-        if total_frames is not None and frame_id >= total_frames:
-            print(f"[SKIP] {video_id} frame {frame_id} >= total frames {total_frames}")
-            continue
 
-        save_path = os.path.join(video_output_dir, f"{frame_id}.jpg")
+        save_path = os.path.join(video_output_dir, f"{frame_id}.webp")
         if os.path.exists(save_path) and os.path.getsize(save_path) > 0:
             done_frames.add(frame_id)
             continue
 
         valid_frames.append(frame_id)
 
-    if total_frames is None:
-        print(f"[START] {video_id}: {len(valid_frames)} frames to extract | total_frames: unknown")
-    else:
-        print(f"[START] {video_id}: {len(valid_frames)} frames to extract | total_frames: {total_frames}")
+    print(f"[START] {video_id}: {len(valid_frames)} frames to extract")
 
     if not valid_frames:
         with checkpoint_lock:
@@ -362,22 +318,27 @@ def process_video(video_id, scenes, checkpoint, cuda_available):
 
 def main():
     check_ffmpeg()
+    check_libwebp()
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
     cuda_available = ffmpeg_supports_cuda()
-    print("========== FFmpeg GPU Batch Frame Extraction ==========")
-    print(f"JSON_DIR:        {JSON_DIR}")
-    print(f"VIDEO_DIR:       {VIDEO_DIR}")
-    print(f"OUTPUT_DIR:      {OUTPUT_DIR}")
-    print(f"CHECKPOINT_PATH: {CHECKPOINT_PATH}")
-    print(f"USE_GPU_DECODE:  {USE_GPU_DECODE}")
-    print(f"FFmpeg CUDA:     {cuda_available}")
-    print(f"MAX_WORKERS:     {MAX_WORKERS}")
 
+    print("========== Fast FFmpeg WebP Frame Extraction ==========")
+    print(f"JSON_DIR:               {JSON_DIR}")
+    print(f"VIDEO_DIR:              {VIDEO_DIR}")
+    print(f"OUTPUT_DIR:             {OUTPUT_DIR}")
+    print(f"CHECKPOINT_PATH:        {CHECKPOINT_PATH}")
+    print(f"USE_GPU_DECODE:         {USE_GPU_DECODE}")
+    print(f"FFmpeg CUDA:            {cuda_available}")
+    print(f"MAX_WORKERS:            {MAX_WORKERS}")
+    print(f"FRAMES_PER_CALL:        {FRAMES_PER_FFMPEG_CALL}")
+    print(f"WEBP_QUALITY:           {WEBP_QUALITY}")
+    print(f"WEBP_COMPRESSION_LEVEL: {WEBP_COMPRESSION_LEVEL}")
+
+    print("[LOAD] Loading scene JSON files...")
     segments = load_all_segments_from_json_dir(JSON_DIR)
     checkpoint = load_checkpoint()
-
-    print(f"Loaded {len(segments)} videos from JSON folder.")
+    print(f"[LOAD] Loaded {len(segments)} videos from JSON folder.")
 
     start_time = time.time()
 
